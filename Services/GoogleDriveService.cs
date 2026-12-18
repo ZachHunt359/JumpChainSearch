@@ -559,7 +559,8 @@ namespace JumpChainSearch.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, $"Error scanning folder {currentPath} via HTTP: {ex.Message}");
+                _logger.LogError(ex, "Error scanning folder {CurrentPath} ({FolderId}) via HTTP", currentPath, folderId);
+                throw new InvalidOperationException($"Google Drive scan failed for folder {currentPath} ({folderId})", ex);
             }
         }
 

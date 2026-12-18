@@ -68,7 +68,7 @@ public static class TagGenerationHelpers
         var fullPath = $"{folderPath}/{fileName}";
         return fullPath.Contains("nsfw", StringComparison.OrdinalIgnoreCase) ||
                fullPath.Contains("adult", StringComparison.OrdinalIgnoreCase) ||
-               fileName.Contains("lewd", StringComparison.OrdinalIgnoreCase);
+               fullPath.Contains("lewd", StringComparison.OrdinalIgnoreCase);
     }
 
     public static void AddSeriesTags(List<DocumentTag> tags, string fileName, string folderPath, int documentId)
