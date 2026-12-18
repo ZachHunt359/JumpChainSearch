@@ -1,6 +1,7 @@
 using System.Reflection;
 using JumpChainSearch.Data;
 using JumpChainSearch.Extensions;
+using JumpChainSearch.Models;
 using JumpChainSearch.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
@@ -13,6 +14,64 @@ namespace JumpChainSearch.Tests;
 
 public sealed class DuplicateMergeJobTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MergesHealthyDuplicateWithoutStealingItsUniqueFileId(bool includeDeadPrimarySource)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(cancellationToken);
+        var services = new ServiceCollection();
+        services.AddDbContext<JumpChainDbContext>(options => options.UseSqlite(connection));
+        services.AddSingleton<IDocumentCountService, DocumentCountService>();
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<JumpChainDbContext>();
+        await context.Database.EnsureCreatedAsync(cancellationToken);
+
+        var primary = new JumpDocument
+        {
+            Name = "Duplicate document", GoogleDriveFileId = "original", MimeType = "application/pdf"
+        };
+        primary.Tags.Add(new DocumentTag { TagName = "Dead Link", TagCategory = "Status" });
+        if (includeDeadPrimarySource)
+            primary.Urls.Add(new DocumentUrl { GoogleDriveFileId = "original", IsDead = true });
+        context.Add(primary);
+        await context.SaveChangesAsync(cancellationToken);
+        var duplicate = new JumpDocument
+        {
+            Name = primary.Name, GoogleDriveFileId = "healthy-copy", MimeType = primary.MimeType,
+            SourceDrive = "New Drive",
+            WebViewLink = "https://drive.google.com/file/d/healthy-copy/view"
+        };
+        duplicate.Tags.Add(new DocumentTag { TagName = "New Drive", TagCategory = "Drive" });
+        context.Add(duplicate);
+        await context.SaveChangesAsync(cancellationToken);
+        var primaryId = primary.Id;
+        context.ChangeTracker.Clear();
+
+        var result = await (Task<IResult>)typeof(DatabaseManagementEndpoints)
+            .GetMethod("MergeDuplicatesCore", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, new object?[]
+            {
+                context, provider.GetRequiredService<IDocumentCountService>(), new HealthyCopyService(), null
+            })!;
+
+        Assert.Equal(200, Status(result));
+        context.ChangeTracker.Clear();
+        var merged = await context.JumpDocuments.Include(document => document.Urls)
+            .Include(document => document.Tags).SingleAsync(cancellationToken);
+        Assert.Equal(primaryId, merged.Id);
+        Assert.Equal("original", merged.GoogleDriveFileId);
+        Assert.Equal("New Drive", merged.SourceDrive);
+        Assert.Equal("https://drive.google.com/file/d/healthy-copy/view", merged.WebViewLink);
+        Assert.Contains(merged.Urls, source => source.GoogleDriveFileId == "healthy-copy" && !source.IsDead);
+        Assert.Equal(includeDeadPrimarySource ? 2 : 1, merged.Urls.Count);
+        Assert.Contains(merged.Tags, tag => tag.TagName == "New Drive");
+        Assert.DoesNotContain(merged.Tags, tag => tag.TagName == "Dead Link");
+    }
+
     [Fact]
     public async Task AcceptsImmediatelyPollsAndReleasesCoordinatorAfterSuccessOrFailure()
     {
@@ -98,5 +157,12 @@ public sealed class DuplicateMergeJobTests
     {
         public Task<DocumentLinkVerificationResult> VerifyPublicLinkAsync(string fileId, string? resourceKey, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Empty database should not check remote links.");
+    }
+
+    private sealed class HealthyCopyService : IDocumentLinkHealthService
+    {
+        public Task<DocumentLinkVerificationResult> VerifyPublicLinkAsync(string fileId, string? resourceKey, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DocumentLinkVerificationResult(
+                fileId == "original" ? DocumentLinkHealth.Dead : DocumentLinkHealth.Healthy, "Test verification"));
     }
 }

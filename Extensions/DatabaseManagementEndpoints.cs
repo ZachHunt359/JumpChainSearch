@@ -478,7 +478,7 @@ public static class DatabaseManagementEndpoints
                     .Collection(document => document.Urls)
                     .LoadAsync();
                 await DocumentLinkEndpoints.VerifySourcesAsync(primaryDocument.Urls, healthService);
-                DocumentLinkEndpoints.SynchronizeDocumentAvailability(primaryDocument);
+                DocumentLinkEndpoints.SynchronizeDocumentAvailability(primaryDocument, updatePrimaryFileId: false);
 
                 duplicateTagsToRemove.AddRange(mergeStats.TagsToRemove);
                 duplicateDocumentsToRemove.AddRange(duplicates);
