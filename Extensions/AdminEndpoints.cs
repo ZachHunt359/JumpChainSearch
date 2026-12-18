@@ -1794,17 +1794,38 @@ public static class AdminEndpoints
             }}
         }}
         
+        let duplicateMergeInProgress = false;
+
+        async function runDuplicateMerge(url) {{
+            if (duplicateMergeInProgress) throw new Error('A duplicate merge is already running on this page.');
+            duplicateMergeInProgress = true;
+            try {{
+                let response = await fetch(url, {{ method: 'POST' }});
+                while (true) {{
+                    if (!(response.headers.get('content-type') || '').includes('json')) {{
+                        throw new Error('Server returned HTTP ' + response.status + '. The merge may still be running; re-analyze duplicates before retrying.');
+                    }}
+                    const data = await response.json();
+                    if (!response.ok || !data.success) {{
+                        throw new Error(data.error || data.detail || data.message || ('Server returned HTTP ' + response.status));
+                    }}
+                    if (!data.isRunning) return data;
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                    response = await fetch('/api/database/merge-duplicates/status/' + data.jobId, {{ cache: 'no-store' }});
+                }}
+            }} finally {{
+                duplicateMergeInProgress = false;
+            }}
+        }}
+
         async function mergeAllDuplicates() {{
             if (!confirm('This will merge ALL duplicate groups. Continue?')) return;
             
             const container = document.getElementById('merge-result');
-            container.innerHTML = '<div style=""color: var(--text-secondary);"">Merging duplicates...</div>';
+            container.innerHTML = '<div style=""color: var(--text-secondary);"">Merging duplicates in the background. Checking for completion...</div>';
             
             try {{
-                const response = await fetch('/api/database/merge-duplicates', {{
-                    method: 'POST'
-                }});
-                const data = await response.json();
+                const data = await runDuplicateMerge('/api/database/merge-duplicates');
                 
                 if (data.success) {{
                     container.innerHTML = `
@@ -1820,7 +1841,7 @@ public static class AdminEndpoints
                     container.innerHTML = '<div style=""color: var(--danger);"">' + (data.message || 'Merge failed') + '</div>';
                 }}
             }} catch (error) {{
-                container.innerHTML = `<div style=""color: var(--danger);"">Error: ${{error.message}}</div>`;
+                container.textContent = 'Error: ' + error.message;
             }}
         }}
         
@@ -1830,10 +1851,7 @@ public static class AdminEndpoints
             const groupsDiv = document.getElementById('duplicate-groups');
             
             try {{
-                const response = await fetch('/api/database/merge-duplicates/' + groupIndex, {{
-                    method: 'POST'
-                }});
-                const data = await response.json();
+                const data = await runDuplicateMerge('/api/database/merge-duplicates/' + groupIndex);
                 
                 if (data.success) {{
                     alert('✅ ' + data.message);

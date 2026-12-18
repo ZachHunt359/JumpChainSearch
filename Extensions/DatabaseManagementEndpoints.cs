@@ -8,6 +8,10 @@ namespace JumpChainSearch.Extensions;
 
 public static class DatabaseManagementEndpoints
 {
+    private static readonly object DuplicateMergeLock = new();
+    private static Task<IResult>? _duplicateMergeTask;
+    private static Guid _duplicateMergeId;
+
     public static RouteGroupBuilder MapDatabaseManagementEndpoints(this RouteGroupBuilder group)
     {
         group.MapPost("/populate", PopulateDatabase);
@@ -15,6 +19,7 @@ public static class DatabaseManagementEndpoints
         group.MapGet("/analyze-duplicates", AnalyzeDuplicates);
         group.MapPost("/merge-duplicates", MergeDuplicates);
         group.MapPost("/merge-duplicates/{groupIndex:int}", MergeDuplicates);
+        group.MapGet("/merge-duplicates/status/{jobId:guid}", GetDuplicateMergeStatus);
         group.MapPost("/cleanup-urls", CleanupDuplicateUrls);
         group.MapPost("/update-schema", UpdateDatabaseSchema);
         
@@ -344,7 +349,65 @@ public static class DatabaseManagementEndpoints
         }
     }
 
-    private static async Task<IResult> MergeDuplicates(
+    private static IResult MergeDuplicates(
+        IServiceScopeFactory scopeFactory,
+        DriveScanCoordinator scanCoordinator,
+        ILoggerFactory loggerFactory,
+        int? groupIndex = null)
+    {
+        if (groupIndex < 0)
+            return Results.BadRequest(new { success = false, error = "Invalid duplicate group index." });
+
+        lock (DuplicateMergeLock)
+        {
+            if (_duplicateMergeTask is { IsCompleted: false })
+                return Results.Conflict(new { success = false, error = "A duplicate merge is already running." });
+
+            if (!scanCoordinator.TryAcquire("duplicate merge", out var lease))
+                return Results.Conflict(new { success = false, error = "Another scan or merge is running.", activeOperation = scanCoordinator.ActiveOperation });
+
+            var jobId = Guid.NewGuid();
+            _duplicateMergeId = jobId;
+            _duplicateMergeTask = Task.Run(async () =>
+            {
+                using var activeMerge = lease;
+                try
+                {
+                    using var scope = scopeFactory.CreateScope();
+                    return await MergeDuplicatesCore(
+                        scope.ServiceProvider.GetRequiredService<JumpChainDbContext>(),
+                        scope.ServiceProvider.GetRequiredService<IDocumentCountService>(),
+                        scope.ServiceProvider.GetRequiredService<IDocumentLinkHealthService>(),
+                        groupIndex);
+                }
+                catch (Exception ex)
+                {
+                    loggerFactory.CreateLogger(nameof(DatabaseManagementEndpoints))
+                        .LogError(ex, "Duplicate merge {JobId} failed", jobId);
+                    return Results.Problem(statusCode: 500, detail: "Duplicate merge failed. Check the server logs.");
+                }
+            });
+
+            return Results.Accepted($"/api/database/merge-duplicates/status/{jobId}",
+                new { success = true, isRunning = true, jobId });
+        }
+    }
+
+    private static IResult GetDuplicateMergeStatus(Guid jobId)
+    {
+        lock (DuplicateMergeLock)
+        {
+            if (_duplicateMergeTask == null || jobId != _duplicateMergeId)
+                return Results.NotFound(new { success = false, error = "Merge status is no longer available. Re-analyze duplicates before retrying." });
+
+            if (!_duplicateMergeTask.IsCompleted)
+                return Results.Accepted(value: new { success = true, isRunning = true, jobId });
+
+            return _duplicateMergeTask.GetAwaiter().GetResult();
+        }
+    }
+
+    private static async Task<IResult> MergeDuplicatesCore(
         JumpChainDbContext context,
         IDocumentCountService documentCountService,
         IDocumentLinkHealthService healthService,
@@ -391,7 +454,10 @@ public static class DatabaseManagementEndpoints
                 .ToHashSet(StringComparer.Ordinal);
 
             // If specific group index provided, merge only that group
-            var groupsToProcess = groupIndex.HasValue && groupIndex.Value < duplicateGroups.Count
+            if (groupIndex.HasValue && groupIndex.Value >= duplicateGroups.Count)
+                return Results.BadRequest(new { success = false, error = "Duplicate group no longer exists. Re-analyze duplicates." });
+
+            var groupsToProcess = groupIndex.HasValue
                 ? new[] { duplicateGroups[groupIndex.Value] }.ToList()
                 : duplicateGroups;
 
